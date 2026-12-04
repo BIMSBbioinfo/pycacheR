@@ -24,9 +24,21 @@ from .cache_file import (
     cache_file_state_info,
     cache_file_state_clear,
     _find_path_specs,
+    set_file_hash_mode,
+    file_hash_mode,
+    exact_file_hash,
+    exact_path_hash,
+    set_sampling,
+    sample_blocks,
 )
 
 __all__ = [
+    "set_file_hash_mode",
+    "file_hash_mode",
+    "exact_file_hash",
+    "exact_path_hash",
+    "set_sampling",
+    "sample_blocks",
     "cache_file",
     "CacheDecorator",
     "track_file",

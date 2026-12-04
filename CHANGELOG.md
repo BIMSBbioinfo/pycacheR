@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### New features
+
+- **Exact file hashing (opt-in)**: `set_file_hash_mode("exact")` or env
+  `CACHER_FILE_HASH=exact` makes file-dependency hashes a full SHA-256 of the
+  bytes (default stays block-sampled `"probabilistic"`). Directory hash = SHA-256
+  of sorted `relpath<TAB>sha256` lines, dot-names skipped, symlinks followed with a loop guard, broken links skipped. Spec in
+  `HASH_SPEC.md`, identical to cacheR and prov with shared test vectors, so R
+  and Python produce the same hash. Persistent SQLite hash cache
+  (`CACHER_HASH_CACHE`, `off` to disable). New exports: `set_file_hash_mode`,
+  `file_hash_mode`, `exact_file_hash`, `exact_path_hash`.
+
+- **Sampled hash v1 with a stated guarantee (changes the default hash)**:
+  `probabilistic_file_hash` samples k = ceil(ln(eps)/ln(1-frac)) stratified
+  64 KB blocks plus first/last block and hashes the file size; any size change
+  is detected and a change touching >= `frac` of blocks is missed with
+  probability <= `eps` (defaults 1e-6, 1 % -> k = 1375, ~86 MiB; smaller files
+  hashed in full). `set_sampling(eps, frac)`, env `CACHER_SAMPLE_EPS` /
+  `CACHER_SAMPLE_FRAC`, `sample_blocks()`. Positions depend only on size
+  (path no longer seeds the sampler). SHA-256, identical to cacheR.
+  Existing cache entries with file dependencies miss once.
+
+### Bug fixes
+
+- `fast_file_hash()` returned `""` for directories, so changes inside a
+  `track_file()`-ed directory were never reported by
+  `cache_tree_changed_files()`. Directories now hash their contents.
+
 ## 1.0.0
 
 ### Breaking changes

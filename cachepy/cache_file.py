@@ -7,6 +7,7 @@ Python port of cacheTree.R + cacheFile.R
 
 from __future__ import annotations
 
+import math
 import os
 import pickle
 import random
@@ -394,76 +395,116 @@ def _digest_obj(obj: Any, algo: str = "xxhash64") -> str:
     return _digest_bytes(data, algo=algo)
 
 
-_FULL_HASH_LIMIT = 5 * 1024 * 1024  # 5 MB — files at or below this are hashed in full
+SAMPLE_BLOCK = 64 * 1024  # spec constant (HASH_SPEC.md)
+_sample_eps: Optional[float] = None
+_sample_frac: Optional[float] = None
+
+
+def set_sampling(eps: Optional[float] = None, frac: Optional[float] = None) -> None:
+    """Set the sampled-hash guarantee: a change touching >= `frac` of the 64 KB blocks of a
+    file is missed with probability <= `eps` (defaults 1e-6, 0.01; env CACHER_SAMPLE_EPS /
+    CACHER_SAMPLE_FRAC). None restores env/default. Changing them changes cache keys."""
+    global _sample_eps, _sample_frac
+    for name, v, hi_ok in (("eps", eps, False), ("frac", frac, True)):
+        if v is not None and not (0 < v < 1 or (hi_ok and v == 1)):
+            raise ValueError(f"{name} must be in (0, 1{']' if hi_ok else ')'}, got {v!r}")
+    _sample_eps, _sample_frac = eps, frac
+    _file_state_cache.clear()
+
+
+def sample_blocks(eps: Optional[float] = None, frac: Optional[float] = None) -> int:
+    """Number of interior sample blocks: smallest k with (1 - frac)^k <= eps,
+    k = ceil(ln(eps) / ln(1 - frac)) (quotient rounded to 9 decimals first; frac = 1 -> k = 1)."""
+    eps = eps if eps is not None else (_sample_eps if _sample_eps is not None
+                                      else float(os.environ.get("CACHER_SAMPLE_EPS") or 1e-6))
+    frac = frac if frac is not None else (_sample_frac if _sample_frac is not None
+                                         else float(os.environ.get("CACHER_SAMPLE_FRAC") or 0.01))
+    if not (0 < eps < 1) or not (0 < frac <= 1):
+        raise ValueError(f"sampling needs 0 < eps < 1 and 0 < frac <= 1 (got eps={eps}, frac={frac})")
+    if frac == 1:
+        return 1
+    return int(math.ceil(round(math.log(eps) / math.log1p(-frac), 9)))
+
+
+def _sample_offsets(size: int, k: int, block: int = SAMPLE_BLOCK) -> List[int]:
+    """First block, one block per stratum of size/k (offset fixed by sha256 of size:i), last block."""
+    offs = [0]
+    stratum = size / k
+    for i in range(k):
+        u = int(hashlib.sha256(f"{size}:{i}".encode()).hexdigest()[:7], 16) / 268435456.0
+        offs.append(int(math.floor(i * size / k + u * (stratum - block))))
+    offs.append(size - block)
+    return offs
 
 
 def probabilistic_file_hash(
     path: os.PathLike | str,
-    block_size: int = 64 * 1024,
-    n_blocks: int = 5,
-    algo: str = "xxhash64",
-    full_hash_limit: int = _FULL_HASH_LIMIT,
+    block_size: Optional[int] = None,
+    n_blocks: Optional[int] = None,
+    algo: Optional[str] = None,
+    full_hash_limit: Optional[int] = None,
+    eps: Optional[float] = None,
+    frac: Optional[float] = None,
 ) -> str:
-    """
-    Probabilistic file hash:
-      - files <= full_hash_limit: hash entire file (exact)
-      - larger files: sample first block, n_blocks random blocks, last block
-    Stable w.r.t file path + size.
+    """Sampled file hash with a stated guarantee (HASH_SPEC.md, identical in cacheR).
+
+    - k = ceil(ln(eps)/ln(1-frac)) interior blocks of 64 KB (default eps=1e-6, frac=0.01 -> k=1375);
+      `n_blocks` overrides k.
+    - files <= (k+2)*64 KB (~90 MB by default) are hashed in full: result == exact_file_hash.
+    - larger files: sha256 over "cacheR-sample-v1\\n<size>\\n<k>\\n" + first block + one block per
+      size/k stratum + last block. Positions depend only on size, so identical bytes hash
+      identically at any path.
+    Guarantees: any size change is detected; a change touching >= frac of blocks is missed with
+    probability <= eps; a small same-size edit is detected with probability ~ (k+2)*64KB/size.
+    `block_size`, `algo`, `full_hash_limit` are accepted for backward compatibility and ignored.
     """
     path = Path(path)
     if not path.exists() or not path.is_file():
         return ""
-
     size = path.stat().st_size
-
-    # small files: hash entirely for exact results
-    if size <= full_hash_limit:
-        with path.open("rb") as f:
-            data = f.read()
-        return _digest_bytes(data, algo=algo)
-
-    blocks: List[bytes] = []
-
+    k = int(n_blocks) if n_blocks is not None else sample_blocks(eps, frac)
+    B = SAMPLE_BLOCK
+    h = hashlib.sha256()
     with path.open("rb") as f:
-        # first block
-        blocks.append(f.read(block_size))
-
-        max_offset = max(size - block_size, 1)
-
-        # deterministic sampling based on path + size
-        seed_val = f"{path}:{size}".encode("utf-8")
-        random.seed(_digest_bytes(seed_val, algo="sha256"))
-
-        for _ in range(n_blocks):
-            offset = random.randint(0, max_offset)
-            f.seek(offset)
-            blocks.append(f.read(block_size))
-
-        # last block
-        f.seek(max(size - block_size, 0))
-        blocks.append(f.read(block_size))
-
-    data = b"".join(blocks)
-    return _digest_bytes(data, algo=algo)
+        if size <= (k + 2) * B:
+            for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                h.update(chunk)
+            return h.hexdigest()
+        h.update(f"cacheR-sample-v1\n{size}\n{k}\n".encode())
+        for off in _sample_offsets(size, k, B):
+            f.seek(off)
+            h.update(f.read(B))
+    return h.hexdigest()
 
 
 def fast_file_hash(
     path: os.PathLike | str,
-    block_size: int = 64 * 1024,
-    n_blocks: int = 5,
+    block_size: Optional[int] = None,
+    n_blocks: Optional[int] = None,
     algo: str = "xxhash64",
 ) -> str:
     """
     Fast file hash using size+mtime as a fingerprint to decide whether
     we need to recompute probabilistic_file_hash.
+
+    In exact mode (see ``set_file_hash_mode``) returns ``exact_path_hash(path)``.
+    Directories hash their contents (they previously all hashed to "").
     """
+    if file_hash_mode() == "exact":
+        return exact_path_hash(path)
     path = Path(path)
+    if path.is_dir():
+        lines = "".join(
+            f"{rel}\t{fast_file_hash(fp, block_size=block_size, n_blocks=n_blocks, algo=algo)}\n"
+            for rel, fp in _dir_files(path)
+        )
+        return hashlib.sha256(lines.encode("utf-8")).hexdigest()
     try:
         st = path.stat()
     except FileNotFoundError:
         return ""
 
-    fp = f"{st.st_size}|{st.st_mtime}"
+    fp = f"{st.st_size}|{st.st_mtime}|{n_blocks if n_blocks is not None else sample_blocks()}"
     prev = _file_state_cache.get(str(path))
     if prev is not None and prev.get("fp") == fp:
         return prev["hash"]
@@ -481,6 +522,127 @@ def fast_file_hash(
             _file_state_cache.pop(k, None)
 
     return h
+
+
+# ============================================================================
+# Exact hashing (opt-in; spec in HASH_SPEC.md, identical to cacheR and prov)
+# ============================================================================
+
+_FILE_HASH_MODES = ("probabilistic", "exact")
+_file_hash_mode: Optional[str] = None
+_exact_cache_db = None  # sqlite3.Connection | False (disabled) | None (not opened yet)
+
+
+def set_file_hash_mode(mode: Optional[str]) -> None:
+    """Select file hashing: "probabilistic" (default) or "exact" (full SHA-256, see HASH_SPEC.md).
+    None reverts to the CACHER_FILE_HASH environment variable / default.
+    Changing mode changes cache keys for file arguments, so existing entries miss once."""
+    global _file_hash_mode
+    if mode is not None and mode not in _FILE_HASH_MODES:
+        raise ValueError(f"file hash mode must be one of {_FILE_HASH_MODES}, got {mode!r}")
+    _file_hash_mode = mode
+    _file_state_cache.clear()
+
+
+def file_hash_mode() -> str:
+    mode = _file_hash_mode or os.environ.get("CACHER_FILE_HASH", "").strip().lower() or "probabilistic"
+    if mode not in _FILE_HASH_MODES:
+        raise ValueError(f"CACHER_FILE_HASH must be one of {_FILE_HASH_MODES}, got {mode!r}")
+    return mode
+
+
+def _dir_files(root: Path) -> List[tuple]:
+    """(relpath, path) for regular files below root, per HASH_SPEC.md: dot-names skipped,
+    symlinks followed, a directory that resolves to itself or an ancestor in the current walk
+    is not entered (loop guard), broken links / non-regular files skipped, sorted bytewise."""
+    out: List[tuple] = []
+
+    def walk(d: Path, rel: str, ancestors: tuple) -> None:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for name in names:
+            if name.startswith("."):
+                continue
+            full = d / name
+            r = f"{rel}/{name}" if rel else name
+            if full.is_dir():
+                real = os.path.realpath(full)
+                if real not in ancestors:
+                    walk(full, r, ancestors + (real,))
+            elif full.is_file():
+                out.append((r, full))
+
+    root = Path(root)
+    walk(root, "", (os.path.realpath(root),))
+    out.sort(key=lambda t: t[0].encode("utf-8"))
+    return out
+
+
+def _exact_cache():
+    global _exact_cache_db
+    if _exact_cache_db is None:
+        loc = os.environ.get("CACHER_HASH_CACHE", "")
+        if loc.lower() == "off":
+            _exact_cache_db = False
+            return False
+        try:
+            import sqlite3
+            if not loc:
+                base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+                loc = os.path.join(base, "cacheR", "exact_hashes.sqlite")
+            os.makedirs(os.path.dirname(loc), exist_ok=True)
+            db = sqlite3.connect(loc, timeout=30)
+            db.execute("CREATE TABLE IF NOT EXISTS files_py (path TEXT PRIMARY KEY, size INTEGER,"
+                       " mtime_ns INTEGER, inode INTEGER, sha256 TEXT)")
+            db.commit()
+            _exact_cache_db = db
+        except Exception as e:  # cache problems must never affect results
+            logger.debug("exact-hash cache disabled: %s", e)
+            _exact_cache_db = False
+    return _exact_cache_db
+
+
+def exact_file_hash(path: os.PathLike | str, use_cache: bool = True) -> str:
+    """Full SHA-256 of a file's bytes ("" if missing). Persistently cached on (path, size, mtime_ns, inode)."""
+    p = os.path.realpath(path)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return ""
+    db = _exact_cache() if use_cache else False
+    if db:
+        try:
+            row = db.execute("SELECT size, mtime_ns, inode, sha256 FROM files_py WHERE path=?", (p,)).fetchone()
+            if row and row[:3] == (st.st_size, st.st_mtime_ns, st.st_ino):
+                return row[3]
+        except Exception as e:
+            logger.debug("exact-hash cache read failed: %s", e)
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    if db:
+        try:
+            db.execute("INSERT OR REPLACE INTO files_py VALUES (?,?,?,?,?)",
+                       (p, st.st_size, st.st_mtime_ns, st.st_ino, digest))
+            db.commit()
+        except Exception as e:
+            logger.debug("exact-hash cache write failed: %s", e)
+    return digest
+
+
+def exact_path_hash(path: os.PathLike | str, use_cache: bool = True) -> str:
+    """Exact hash of a file or directory per HASH_SPEC.md ("" if missing)."""
+    p = Path(path)
+    if p.is_dir():
+        text = "".join(f"{rel}\t{exact_file_hash(fp, use_cache)}\n" for rel, fp in _dir_files(p))
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if p.is_file():
+        return exact_file_hash(p, use_cache)
+    return ""
 
 
 # ============================================================================
